@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -37,15 +38,17 @@ int main() {
     if (!devices) return 1;
     physical_devices = devices;
     for (int count = 1; count <= 4; ++count) {
-        PleShards shards;
-        shards.load(t, count, 0);
-        for (int start = 0; start < n; ++start) {
-            size_t rows[16];
-            float result[16 * width];
-            for (int h = 0; h < 16; ++h) rows[h] = (start + h * 13) % n;
-            shards.read(rows, t.type, result);
-            for (int h = 0; h < 16; ++h)
-                if (std::memcmp(data.data() + width * rows[h], result + width * h, width * sizeof(float))) return 1;
+        for (size_t budget : {size_t(SIZE_MAX), size_t(7 * width * sizeof(float))}) {
+            PleShards shards;
+            shards.load(t, count, 0, budget);
+            for (int start = 0; start < n; ++start) {
+                size_t rows[16];
+                float result[16 * width];
+                for (int h = 0; h < 16; ++h) rows[h] = (start + h * 13) % n;
+                shards.read(rows, t.type, result);
+                for (int h = 0; h < 16; ++h)
+                    if (std::memcmp(data.data() + width * rows[h], result + width * h, width * sizeof(float))) return 1;
+            }
         }
         std::printf("%d shard(s): all 97 rows matched\n", count);
     }

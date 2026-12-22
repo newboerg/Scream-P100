@@ -13,7 +13,7 @@ __global__ void gather_ple_rows(const uint8_t* table, size_t width, PleJobs jobs
 
 struct PleShard {
     int dev = -1;
-    size_t first = 0, end = 0;
+    size_t first = 0, end = 0, resident = 0;
     uint8_t *table = nullptr, *out = nullptr, *host = nullptr;
     cudaStream_t stream{};
     ~PleShard() {
@@ -33,7 +33,9 @@ struct PleShards {
     PleShard shards[4];
     int count = 0;
     size_t width = 0;
-    void load(const GTensor& t, int helpers, int first_device = 2) {
+    const uint8_t* mapped = nullptr;
+    void load(const GTensor& t, int helpers, int first_device = 2, size_t byte_limit = SIZE_MAX) {
+        mapped = t.data;
         count = helpers;
         width = t.row_bytes();
         if (!width || t.nbytes % width) throw std::runtime_error("invalid PLE row size");
@@ -46,7 +48,13 @@ struct PleShards {
             s.end = s.first + rows / count + (size_t(i) < rows % count);
             s.dev = first_device + i;
             CK(cudaSetDevice(s.dev));
-            size_t bytes = (s.end - s.first) * width;
+            size_t free_bytes, total_bytes;
+            CK(cudaMemGetInfo(&free_bytes, &total_bytes));
+            constexpr size_t reserve = size_t(256) << 20;
+            const size_t budget = std::min(byte_limit, free_bytes > reserve ? free_bytes - reserve : 0);
+            s.resident = std::min(s.end - s.first, budget / width);
+            if (!s.resident) throw std::runtime_error("insufficient free VRAM on PLE helper " + std::to_string(s.dev));
+            size_t bytes = s.resident * width;
             CK(cudaMalloc(&s.table, bytes));
             CK(cudaMemcpy(s.table, t.data + s.first * width, bytes, cudaMemcpyHostToDevice));
             CK(cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking));
@@ -63,6 +71,10 @@ struct PleShards {
             int i = 0;
             while (i < count && rows[h] >= shards[i].end) ++i;
             if (i == count) throw std::runtime_error("PLE row outside GGUF table");
+            if (rows[h] - shards[i].first >= shards[i].resident) {
+                table_row(type, mapped + rows[h] * width, 128, dst + h * 128);
+                continue;
+            }
             auto& j = jobs[i];
             j.rows[j.count] = rows[h] - shards[i].first;
             j.heads[j.count++] = h;
