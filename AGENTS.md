@@ -38,7 +38,7 @@ On an idle host, set MAX_CARDS to the number of visible P100s and OUTPUT_DIR to 
 bash engine-q4e/bench/compare_cards.sh "$UPSTREAM_Q4E" engine-q4e/build/q4e "$FIRST_GGUF" "$MAX_CARDS" "$OUTPUT_DIR"
 ```
 
-For Q6 on two 16 GiB cards set Q4E_KV_KEEP_MIB=700 and Q4E_PF_CHUNK=256 for the reference and fork. The script compares all 248320 next-token float logits and 16 greedy IDs after 4, 257, 33, 1025, 2057 and 4097 input tokens at 8192 context. The first comparison uses the original defaults. Check the fallback against upstream separately with Q4E_PF=0 and Q4E_WIN=8. Different reader kernels can produce different logits.
+For the 8192-position Q6 dump test on two 16 GiB cards set Q4E_KV_KEEP_MIB=700 and Q4E_PF_CHUNK=256 for the reference and fork. The 32768-position serve profile uses different settings. The script compares all 248320 next-token float logits and 16 greedy IDs after 4, 257, 33, 1025, 2057 and 4097 input tokens at 8192 context. The first comparison uses the original defaults. Check the fallback against upstream separately with Q4E_PF=0 and Q4E_WIN=8. Different reader kernels can produce different logits.
 
 To test generation, continuation and rewind with greedy decoding and seeded sampling, capture stdout from each command and compare token arrays. Inspect stderr for acceptance statistics.
 
@@ -88,3 +88,13 @@ Median of three warm requests with 2048 input and 128 output tokens, 8192 contex
 With 256 input tokens and 128 output tokens, original Q6 took 1.388 s and the new layer mode took 2.027 s. Keep the two-card default, especially for long replies. With MTP and lookup enabled the new layer mode took 1.804 s and 3.266 s on the short and long Q6 cases. Its prefill block fell from 1024 to 512 for memory. All 776 Q6 benchmark tokens matched with and without drafts, as did Q4. Leave layer drafting opt-in. The original engine and this fork in two-card mode also matched all 776 Q4 tokens with drafts enabled, at 2.082 s and 2.083 s for the long case.
 
 The fallback with Q4E_PF=0 also matched the original eight-row window reference for 4 and 257 input tokens on Q4 and Q6. The maximum temperatures sampled every five seconds throughout these short tests were 47 and 46 °C. Repeat thermal testing under sustained load on the target hardware.
+
+## Two-card Q6 profile correction
+
+Rebuild q4e and generate fresh profiles. For an existing two-card Q6 profile with one slot, 32768 positions and speculation off, set `Q4E_SKIP_UNUSED_MTP=1`, `Q4E_KV_KEEP_MIB=700` and `Q4E_PF_CHUNK=1024` in the profile environment. Existing profiles are preserved by setup. The switch only affects the native two-card serve path with speculation disabled. Explicit `--spec 2` still loads the draft layer. The defaults for direct invocation, dumps and the layer pipeline are unchanged.
+
+The old Q6 profile failed at startup on two 16 GiB P100s at 32768 positions. With unused NextN weights and KV omitted, the new profile retained 523 MB free when serving. A 256 / 32640 / 256 input sequence with 64 greedy output tokens per request matched all 192 upstream IDs. The middle prompt took 17.717 s to read versus 34.484 s with upstream 317079b at 256 rows and Q4E_KV_KEEP_MIB=460 (152 MB free). This compares complete configurations. The improvement includes larger prefill blocks. Do not use the tight reference reserve as a deployment default.
+
+The earlier 3.582 s Q6 two-card result used a 256-row block. In a repeat at 8192 positions the same executable at 256, 512 and 768 rows took 3.577, 2.832 and 2.598 s respectively for 2048 input and 128 output tokens. Keep tensor split on two cards even for this prompt-heavy workload. Layer mode remains the option for three through six cards.
+
+With the corrected profile at 8192 positions the median was 2.308 s (1805.0 input and 108.9 output tokens/s). At 32768 positions it was 2.304 s. All 776 generated IDs matched the earlier Q6 benchmark in each case. Q4 with explicit MTP and lookup still matched the 776 upstream IDs and took 2.082 s.

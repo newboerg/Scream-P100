@@ -1244,7 +1244,7 @@ static void scd_open(int dev) {
 }
 
 static bool layer_split = false;
-void load_card(Card& k, const GgufMin& g, int begin = 0, int end = NL, bool with_draft = false) {
+void load_card(Card& k, const GgufMin& g, int begin = 0, int end = NL, bool with_draft = true) {
     CK(cudaSetDevice(k.dev));
     CK(cudaStreamCreateWithFlags(&k.st, cudaStreamNonBlocking));
     if (ipri()) {
@@ -1275,7 +1275,7 @@ void load_card(Card& k, const GgufMin& g, int begin = 0, int end = NL, bool with
         load_layer(k, g, k.L[il], il, vh, kh);
         if (!layer_split && k.c == 0 && il % 8 == 7) std::fprintf(stderr, "q4e: layers 0-%d loaded\n", il);
     }
-    if (!layer_split || with_draft) {
+    if (with_draft) {
     // the MTP layer: its dense K-quant matrices as Q8_0 (they make drafts only: the window checks every one)
     g_dense_q8 = true;
 #ifdef Q4E_TITAN
@@ -1754,7 +1754,7 @@ struct Engine {
         return dst;
     }
 
-    explicit Engine(const std::string& path) : g(path) {
+    explicit Engine(const std::string& path, bool with_draft = true) : g(path) {
         tok_embd = &g.t("token_embd.weight");
         ple_tab = &g.t("per_layer_token_embd.weight");
         tok_data = tok_embd->data;
@@ -1791,7 +1791,7 @@ struct Engine {
         for (int c = 0; c < 2; ++c) {
             k[c].c = c;
             k[c].dev = c;
-            load_card(k[c], g);
+            load_card(k[c], g, 0, NL, with_draft);
             CK(cudaMalloc(&k[c].d_pos, 4));
             if (VISION) CK(cudaMalloc(&k[c].rtab, (size_t) MAXPOS * 3 * 4));   // before the K/V takes what is left
             CK(cudaMalloc(&k[c].cnt, 4));
@@ -5304,7 +5304,10 @@ int serve_main(int argc, char** argv) {
         opts.batch = 1;
         return serve(pipeline, opts);
     }
-    Engine en(a.model);
+    // Q6 on two 16 GiB boards can reclaim the unused NextN weights and KV.
+    // Keep the upstream allocation by default. Explicit speculation always wins.
+    const char* skip_mtp = std::getenv("Q4E_SKIP_UNUSED_MTP");
+    Engine en(a.model, a.spec > 0 || !skip_mtp || std::string(skip_mtp) != "1");
     // (12 Dec) the cards' least free memory after each step of the start, in one line (where the memory goes, e.g. for UD-Q5_K_XL)
     std::string mem;
     auto memstep = [&](const char* what) {

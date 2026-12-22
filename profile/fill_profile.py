@@ -269,7 +269,9 @@ def main():
             if key in cfg["args"]:
                 cfg["args"][cfg["args"].index(key) + 1] = "0"
         cfg["args"][cfg["args"].index("--max-context") + 1] = "32768"
-        cfg["env"].update(Q4E_KV_KEEP_MIB="700", Q4E_PF_CHUNK="256")
+        # Keep 32K KV resident on two 16 GiB P100s. At spec=0 the unused
+        # NextN weights and KV would otherwise trigger the tiered fallback.
+        cfg["env"].update(Q4E_KV_KEEP_MIB="700", Q4E_PF_CHUNK="1024", Q4E_SKIP_UNUSED_MTP="1")
         if "--batch" in cfg["args"]:
             cfg["args"][cfg["args"].index("--batch") + 1] = "1"
     if a.cards > 2:
