@@ -259,6 +259,7 @@ def main():
         cfg["env"]["Q4E_PF_CHUNK"] = "4096"
         cfg["env"]["Q4E_KV_KEEP_TIER_MIB"] = "2250"
     if a.cards > 2:
+        cfg["gpu_order"] = "as_given"
         cfg["args"].extend(["--cards", str(a.cards)])
     cfg["gpu"] = ",".join(c.strip() for c in cards)
     if a.p5000 and a.engine == "q4e":

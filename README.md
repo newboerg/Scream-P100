@@ -2,6 +2,8 @@
 
 # 😱 Scream P100
 
+**Multi-P100 fork.** Qwen4 q4e accepts `--cards 2` through `--cards 6`. The first pair runs the transformer. Additional cards store and gather PLE embedding rows. See the [placement, build and test notes](AGENTS.md).
+
 **Big MoE and dense models on two retired Tesla P100s. Loud fans, fast tokens.**
 
 [![Scream P100 on two Tesla P100 16 GB, seven models on six engines: Qwen4-35B-A3B on q4e, our own engine, at 156 tok/s writing, 300-312 on code edits and 1,857 reading a 36k prompt (2,239 with the opt-in 185 W while reading), or four chats at once at 220 tok/s; Inkling 2 Mini at 99 and 1,031 on its own engine; Qwen3.8-Flash-Next 125B and Edge0-145B at 55-74 and 691-1,012 on strata-split-2; Muse Glimmer 1.5 30B at 48 and 345 (399 with the opt-in 185 W while reading) with 1M context on its own engine; Mistral 5 Nano at 70-71 and 717 on its own engine; Qwen4 on two Tesla M40, and contributors' P40, P5000 and MI25 builds](docs/scream-p100-1220.jpg)](#-engines-and-models-at-a-glance)
