@@ -45,7 +45,8 @@
 --exe        the engine, if build.sh was run with another build directory (default build/split/strata-split-2; with
              --ram 32, and --ram 64 with --model q4_k_xl, the low-RAM engine, build-32g/split/strata-split-2 from
              'bash build.sh --32g')
---gpu        the two P100 as nvidia-smi numbers them (default "0,1")
+--cards      total number of P100s, 2 through 6 (default 2)
+--gpu        distinct ordered P100 indices from nvidia-smi
 --ram        96 (default): the template as it is; 64: the 64 GB mode. With IQ3_S (README, "64 GB of RAM"): FNX_PLE_RAM=0,
              FNX_EXPERT_DYN_GIB=13, --max-context 262144 without YaRN, --conversation-cache-mib 2000. With --model q4_k_xl
              (docs/GUIDE.md, "UD-Q4_K_XL on 64 GB"; exact, not with --fast): FNX_SSD_EXPERTS=1, FNX_SSD_RAM_GIB (--ssd-ram-gib,
@@ -93,6 +94,8 @@ MODELS = {
 # Qwen4-35B-A3B's weights on q4e (docs/Q4E.md, "Other weights"): the files and the name the server reports. The templates name
 # UD-Q4_K_XL's files; another quant swaps them (12 Dec 2026)
 QWEN4_QUANTS = {
+    "q6_k": ("Qwen4-35B-A3B-UD-Q6_K-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q6_k"),
+    "q8_0": ("Qwen4-35B-A3B-Q8_0-0000{}-of-00002.gguf", "qwen4-35b-a3b-q8_0"),
     "q4_k_xl": ("Qwen4-35B-A3B-UD-Q4_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q4_k_xl"),
     "q5_k_xl": ("Qwen4-35B-A3B-UD-Q5_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q5_k_xl"),
     "abliterated": ("Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q4_k_xl-abliterated"),
@@ -258,7 +261,24 @@ def main():
         # 1,820 tok/s) and still keeps ~191,000 positions on the cards
         cfg["env"]["Q4E_PF_CHUNK"] = "4096"
         cfg["env"]["Q4E_KV_KEEP_TIER_MIB"] = "2250"
+    if a.quant == "q8_0" and a.cards < 3:
+        sys.exit("Q8_0 requires three or more P100s")
+    if a.quant == "q6_k" and a.cards == 2:
+        cfg["drafting"] = "off"
+        for key in ("--spec", "--lookup"):
+            if key in cfg["args"]:
+                cfg["args"][cfg["args"].index(key) + 1] = "0"
+        cfg["args"][cfg["args"].index("--max-context") + 1] = "32768"
+        cfg["env"].update(Q4E_KV_KEEP_MIB="700", Q4E_PF_CHUNK="256")
+        if "--batch" in cfg["args"]:
+            cfg["args"][cfg["args"].index("--batch") + 1] = "1"
     if a.cards > 2:
+        a.vision_exe = None
+        cfg["drafting"] = "off"
+        for key, value in (("--batch", "1"), ("--spec", "0"), ("--lookup", "0"),
+                           ("--max-context", "131072" if a.quant == "q8_0" else "262144")):
+            if key in cfg["args"]:
+                cfg["args"][cfg["args"].index(key) + 1] = value
         cfg["gpu_order"] = "as_given"
         cfg["args"].extend(["--cards", str(a.cards)])
     cfg["gpu"] = ",".join(c.strip() for c in cards)

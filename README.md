@@ -2,7 +2,7 @@
 
 # 😱 Scream P100
 
-**Multi-P100 fork.** Qwen4 q4e accepts `--cards 2` through `--cards 6`. The first pair runs the transformer. Additional cards store and gather PLE embedding rows. See the [placement, build and test notes](AGENTS.md).
+**Multi-P100 fork.** Qwen4 q4e keeps its original two-card engine. With `--cards 3` through `--cards 6`, each P100 owns a contiguous range of transformer layers and their KV cache. The layer path serves one text conversation. See [setup, limitations and validation](AGENTS.md).
 
 **Big MoE and dense models on two retired Tesla P100s. Loud fans, fast tokens.**
 

@@ -1,40 +1,63 @@
-# Qwen4 q4e multi-P100 fork
+# Qwen4 q4e on 2–6 PCIe P100s
 
-Upstream base is Megla123/Scream-P100 commit 317079b. Preserve the two-card CLI, profile JSON, GGUF row format, and arithmetic. The new option applies to the Qwen4 q4e engine.
+Upstream is Megla123/Scream-P100 at 317079b. Preserve the two-card CLI, profile, GGUF layout and arithmetic. Other Scream engines retain their upstream device layouts. This branch supersedes the earlier helper-only PLE experiment.
 
-## Operation
+## Running
 
-Build with CUDA 12.x for sm_60 using `bash engine-q4e/build.sh`. With a fresh data directory, use `bash setup.sh DATA --model qwen4_35b --cards 5`, followed by `bash run.sh DATA`. For specific physical GPUs, add e.g. `--gpu 2,0,1,3,4` to setup. Setup keeps existing profiles. For a direct engine invocation, set CUDA_VISIBLE_DEVICES in the intended order and add `--cards 5` to the usual q4e arguments. The count includes the first two devices. The default is two. Other Scream engines retain their upstream device layouts.
+Build on the GPU host with CUDA 12.x for sm_60. LOKI uses CUDA 12.8 and GCC 13. For a RAM build set B and TMPDIR to an executable tmpfs with several GiB available, then copy the linked binary to engine-q4e/build/q4e. Use a fresh data directory because setup preserves existing profiles.
 
-## Hardware and placement
+```sh
+bash engine-q4e/build.sh
+bash setup.sh DATA --model qwen4_35b --quant q6_k --cards 3
+bash run.sh DATA
+```
 
-The PCIe Tesla P100 16 GB has 732 GB/s of local HBM2 bandwidth and a 250 W maximum board power according to [NVIDIA's datasheet](https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/tesla-p100/pdf/nvidia-tesla-p100-PCIe-datasheet.pdf). Local HBM bandwidth does not predict cross-socket traffic. The development host reports Gen3 x16 and a SYS path between its two cards on separate NUMA nodes. Check the target topology with `nvidia-smi topo -m`.
+For Q8_0 select `--quant q8_0` with at least three 16 GiB boards. Setup uses the same pinned Unsloth revision for Q4, Q6 and Q8 and checks model file sizes and hashes. The Q8_0 files occupy about 60 GB combined. The first shard alone is about 38.2 GB. Full-model Q8 remains experimental.
 
-Devices 0 and 1 retain q4e's tensor split, graphs and KV allocations. Devices 2 through N-1 hold disjoint contiguous ranges of the quantized PLE embedding table. Each helper gathers the requested rows locally. Only the selected row bytes pass through pinned host buffers. No helper-to-helper peer access is needed. This reduces host memory used for the private PLE copy. Additional cards do not increase the two main cards' KV capacity or distribute their attention and expert kernels.
+For explicit physical ordering add e.g. `--gpu 2,0,1`. Otherwise setup selects the least busy P100s and groups them by NUMA node. Verify the topology with `nvidia-smi topo -m`. For direct engine execution set CUDA_VISIBLE_DEVICES in the intended order and pass the card count to q4e. The [PCIe P100 data sheet](https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/tesla-p100/pdf/nvidia-tesla-p100-PCIe-datasheet.pdf) specifies up to 250 W per board. Verify cooling and power protection for the full card count before sustained tests. LOKI's current protection was designed for up to three GPUs.
 
-Assign whole rows by quotient and remainder. Shard sizes differ by at most one row. Each helper keeps a 256 MiB VRAM margin at allocation time. If its range exceeds the remaining budget, look up the tail directly in the mapped GGUF. The Q4_K_XL table examined has 160,003,584 rows of 72 bytes (10.73 GiB). Q6_K uses 136 bytes per row (20.27 GiB), so a 16 GB helper needs the host fallback with three cards total. Each shard reserves staging for all 16 requested heads, including the case where every lookup lands on one shard. The host restores head order and uses the upstream dequantizer. The helper streams are synchronized before their results are consumed. Each token incurs transfers and synchronization. Speedup has not been demonstrated.
+## Architecture and limits
+
+Without a flag or with `--cards 2`, q4e uses the original two-way tensor split. For tests only, Q4E_LAYER_SPLIT=1 selects the layer path even on two boards. Three to six boards automatically use the layer path. The earlier PLE shard benchmark is separate from the inference engine. The token and PLE tables stay in host RAM, with the original mapped option Q4E_TABLES_RAM=0.
+
+Each GPU owns a consecutive range of the 40 layers. The planner uses actual free VRAM minus 512 MiB per device and prefix sums of GGUF tensor sizes, KV and pooled key estimates, including the final output projection on the last card. It rounds to whole layers. Repacking, duplicated tensors and CUDA workspace make the estimate approximate. Startup checks for 256 MiB remaining per device after graph creation. A failed allocation or reserve check requires a smaller context or more free VRAM. There is no automatic spill of full layers.
+
+Each stage runs both tensor halves locally on a shared main stream with q4e's auxiliary streams. A local addition replaces the inter-card reduction. Residual and normalization data cross each boundary once via pinned host memory, with no peer access requirement. K/V and pooled keys stay local to the attention layer. Raw QSA index keys use upstream's mapped host storage. The next stage waits for the previous one. Extra cards primarily provide capacity. Speedup has not been demonstrated.
+
+The layer path supports a single text conversation, eight-token prompt windows and single-token tails and decode. It disables MTP, prompt lookup, vision and batch slots. A partial rewind replays the prompt from the start. The original bulk prefill and tiered KV paths remain specific to the default two-card engine. Layer profiles initially request 262144 positions for Q6 and 131072 for Q8. These are configuration values, not measured limits.
 
 ## Validation
 
-Build on the GPU host. For a RAM build set B and TMPDIR to an executable tmpfs with several GiB available and copy the linked binary back to persistent storage. The development build uses CUDA 12.8 and GCC 13.
-
-Run the lookup regression with:
-```sh
-nvcc -arch=sm_60 -std=c++17 engine-q4e/bench/ple_shards_test.cu engine-q4e/src/gguf_min.cpp -o /tmp/q4e-ple-test
-/tmp/q4e-ple-test
-```
-Pass a Qwen4 GGUF first shard as an optional argument to compare actual encoded rows at the first and last device-resident rows and at both host-tail boundaries. This passed on IQ4_NL (Q4_K_XL) and Q8_0 (Q6_K) PLE tables for each shard count.
-
-The synthetic test uses 97 rows, checks all rows byte for byte, and places one through four logical shards on the available physical devices. On the two-P100 development host all four layouts passed with fully resident rows and with a seven-row residency limit to force mixed host/device lookups. Profiles for counts 2 through 6 were generated. The default profile matched upstream byte for byte. Explicit GPU order is retained in the multi-card profile. Hardware acceptance on 3, 4, 5 and 6 physical P100s remains open. On each target compare greedy tokens and dumped logits against the two-card build on the same GGUF, then compare prompt and decode rates, peak memory, temperature and power at the same context length.
-
-## Full engine comparison
-
-On an idle host with enough free VRAM, run the following from the repository root. Set MAX_CARDS to the number of visible cards (2 through 6). Use the same CUDA toolkit and build options for the upstream 317079b executable and the fork. The output directory must be new.
+On an idle host, set MAX_CARDS to the number of visible P100s and OUTPUT_DIR to a new directory. Use identical CUDA toolchains and a Q4 or Q6 first shard. Upstream has no Q8_0 expert path for the full comparison.
 
 ```sh
 bash engine-q4e/bench/compare_cards.sh "$UPSTREAM_Q4E" engine-q4e/build/q4e "$FIRST_GGUF" "$MAX_CARDS" "$OUTPUT_DIR"
 ```
 
-The script compares the full next-token logits and 16 greedy token IDs per prompt against upstream. It exercises both single-step input (4 tokens) and chunked prefill (257 tokens) with an 8192-position context. It stops at the first mismatch and preserves dumps and logs.
+For Q6 on two 16 GiB cards set Q4E_KV_KEEP_MIB=700 and Q4E_PF_CHUNK=256 for the reference and fork. The script compares all 248320 next-token float logits and 16 greedy IDs after 4 and 257 input tokens at 8192 context. The first comparison uses the original defaults. For the layer path use Q4E_PF=0 and Q4E_WIN=8 on the reference. The bulk reader and window kernels can produce different logits and generated text.
 
-On 2026-12-22, the CUDA 12.8 build of 3de8180 on two PCIe P100s produced byte-identical dumps with the default CLI and explicit --cards 2 on Qwen4 UD-Q4_K_XL. Requests for 3 through 6 cards exited with code 2 on this host. Compute Sanitizer memcheck reported zero errors for the separate synthetic and GGUF boundary tests. These checks do not establish parity with upstream or throughput on additional physical cards.
+For Q8_0, extract the first eight experts from each of blk.0.ffn_down_exps.weight, blk.0.ffn_gate_exps.weight and blk.0.ffn_up_exps.weight (8912896 bytes each). Pass the three raw slices in that order.
+
+```sh
+nvcc -arch=sm_60 -O3 -std=c++17 engine-q4e/bench/layer_q8_test.cu -o /tmp/layer-q8
+compute-sanitizer --tool memcheck --error-exitcode 19 /tmp/layer-q8 DOWN GATE UP
+```
+
+On LOKI the Q8_0 kernel comparison against CPU dot products gave maximum absolute errors below 9e-7 on both halves. Memcheck found zero errors. This checks selected real weights only. Full inference on 3, 4, 5 and 6 physical P100s remains open.
+
+## LOKI results, 2026-12-22
+
+Two Tesla P100 PCIe 16 GB on separate sockets, SYS interconnect, CUDA 12.8 sm_60. Built upstream 317079b from a git archive and the fork in separate RAM builds. With UD-Q4_K_XL and UD-Q6_K, default and explicit `--cards 2` matched upstream byte for byte for both prompts and both token files per quant. The forced layer path separately matched the upstream window reference on both models. In the 257-token Q4 case the default bulk reader and windows gave different first IDs (197 and 220 respectively). This is reproducible with upstream alone.
+
+| Model | GPU 0 layers | GPU 1 layers | Free MiB after layer graphs at 8192 |
+| --- | --- | --- | --- |
+| UD-Q4_K_XL | 0–21 | 22–39 | 2925 / 3443 |
+| UD-Q6_K | 0–20 | 21–39 | 1261 / 1175 |
+
+With equal free VRAM on three boards, the GGUF metadata and planner predict Q6 boundaries 0/15/28/40 at 262144 positions and Q8_0 boundaries 0/14/27/40 at 131072 positions. Largest estimated stage sizes are 10.65 GiB and 12.62 GiB respectively before additional buffers and repacking. Validate allocations, accuracy and thermals on physical boards before increasing context.
+
+The Q4 text server test sent three GEN requests with 4, 2057 and 4 tokens in one process, greedy 16 each. Both the forced layer path and upstream with bulk prefill disabled returned identical IDs across the QSA threshold and the subsequent rewind. For the middle request the layer path read 179.0 tokens/s and generated 61.4 tokens/s. Upstream read 354.6 tokens/s and generated 116.6 tokens/s. These are single-run protocol timings on two GPUs, including the effect of different window sizes. Leave the original engine enabled for two GPUs.
+
+For a separate Q4 regression build on LOKI, logical stage d selected CUDA device d modulo 2. Each physical board's estimated capacity was divided by the number of stages assigned to it. Only this test binary relaxed the visible-device count check. Three, four, five and six stages matched the upstream window dumps byte for byte for both prompts. This exercises the residual transfers, layer boundaries and local KV placement. It cannot test addressing physical devices 2–5, their PCIe topology or aggregate VRAM. The release executable rejects requests for more visible GPUs than are available.
+
+The same test build also matched the Q6 window reference with three logical stages (11, 20 and 9 layers) on two physical boards at 8192 context.

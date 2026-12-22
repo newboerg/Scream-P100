@@ -18,13 +18,22 @@ run_case() {
     }
     for i in 0 1; do
         [[ -s "$out/$name.$i" && $(wc -l < "$out/$name.$i.tok") == 16 ]]
-        cmp "$out/reference.$i" "$out/$name.$i"
-        cmp "$out/reference.$i.tok" "$out/$name.$i.tok"
+        cmp "$out/$baseline.$i" "$out/$name.$i"
+        cmp "$out/$baseline.$i.tok" "$out/$name.$i.tok"
     done
     echo "$name passed"
 }
+baseline=reference
 run_case reference "$reference"
 run_case default "$fork"
-for ((n=2; n<=max; n++)); do
+run_case cards-2 "$fork" --cards 2
+
+# The layer pipeline uses q4e window kernels for every prompt. Upstream's
+# fast bulk reader can round differently. Compare like with like here.
+export Q4E_PF=0 Q4E_WIN=8
+baseline=windows
+run_case windows "$reference"
+Q4E_LAYER_SPLIT=1 run_case layers-2 "$fork" --cards 2
+for ((n=3; n<=max; n++)); do
     run_case "cards-$n" "$fork" --cards "$n"
 done

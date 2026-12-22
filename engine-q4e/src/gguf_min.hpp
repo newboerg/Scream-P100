@@ -43,6 +43,7 @@ public:
     std::vector<uint64_t> ua(const std::string& key) const;  // the same array as unsigned
     bool has(const std::string& key) const;
     const std::vector<std::string>& sa(const std::string& key) const;   // string arrays (the tokenizer's tokens)
+    const std::map<std::string, GTensor>& tensors() const { return tensors_; }
 private:
     struct Map { void* base = nullptr; size_t size = 0; int fd = -1; };
     std::vector<Map> maps_;

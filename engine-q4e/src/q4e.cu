@@ -1243,7 +1243,8 @@ static void scd_open(int dev) {
     std::atexit(scd_write);
 }
 
-void load_card(Card& k, const GgufMin& g) {
+static bool layer_split = false;
+void load_card(Card& k, const GgufMin& g, int begin = 0, int end = NL) {
     CK(cudaSetDevice(k.dev));
     CK(cudaStreamCreateWithFlags(&k.st, cudaStreamNonBlocking));
     if (ipri()) {
@@ -1270,10 +1271,11 @@ void load_card(Card& k, const GgufMin& g) {
     for (int j = 0; j < 8; ++j) vh.push_back(8 * c + j);
     for (int j = 0; j < 8; ++j) vh.push_back(16 + 8 * c + j);
     for (int j = 0; j < 8; ++j) kh.push_back(8 * c + j);
-    for (int il = 0; il < NL; ++il) {
+    for (int il = begin; il < end; ++il) {
         load_layer(k, g, k.L[il], il, vh, kh);
-        if (k.c == 0 && il % 8 == 7) std::fprintf(stderr, "q4e: layers 0-%d loaded\n", il);
+        if (!layer_split && k.c == 0 && il % 8 == 7) std::fprintf(stderr, "q4e: layers 0-%d loaded\n", il);
     }
+    if (!layer_split) {
     // the MTP layer: its dense K-quant matrices as Q8_0 (they make drafts only: the window checks every one)
     g_dense_q8 = true;
 #ifdef Q4E_TITAN
@@ -1294,11 +1296,14 @@ void load_card(Card& k, const GgufMin& g) {
         k.hh_norm = upload_f(f32_of(g.t(f("nextn.hc_head_norm.weight"))));
     }
     g_dense_q8 = false;
+    }
+    if (end == NL) {
     k.head_norm = upload_f(f32_of(g.t("output_hc_norm.weight")));
     k.head_down = mat_all(g.t("output_hc_down.weight"));
     k.head_up = mat_all(g.t("output_hc_up.weight"));
     const GTensor& o = g.t("output.weight");
     k.out = mat(o, take_rows(o, {{c * VOCAB / 2, VOCAB / 2}}), N);
+    }
 #ifdef Q4E_TITAN
     {   // how much VRAM is left after the weights
         size_t fr = 0, tot = 0;
@@ -1704,10 +1709,9 @@ static void p2p_check() {
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), r.status == 0 ? ok : r.why.c_str());
 }
 }
-#include "ple_shards.cuh"
+#include "layer_q8.cuh"
 static int requested_cards = 2;
 struct Engine {
-    PleShards ple_shards;
     GgufMin g;
     Card k[2];
     const GTensor* tok_embd;
@@ -1758,18 +1762,19 @@ struct Engine {
         if (const char* tr = std::getenv("Q4E_TABLES_RAM"); !tr || std::string(tr) != "0") {   // Q4E_TABLES_RAM=0: read the mapping
             const auto t0 = std::chrono::steady_clock::now();
             tok_data = own_copy(tok_embd, tok_own);
-            if (requested_cards == 2) ple_data = own_copy(ple_tab, ple_own, tables_pin());
+            ple_data = own_copy(ple_tab, ple_own, tables_pin());
             std::fprintf(stderr, "q4e: token and PLE tables in own memory%s (%.1f GB) in %.1f s\n",
                          tables_pin() ? ", PLE's page-locked" : "",
                          (tok_embd->nbytes + ple_tab->nbytes) / 1e9,
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         }
-        if (requested_cards > 2) ple_shards.load(*ple_tab, requested_cards - 2);
+
         ple_mult = g.ua("qwen4exp.ple.layer_multipliers");
         ple_off = g.ua("qwen4exp.ple.head_offsets");
         ple_voc = g.ua("qwen4exp.ple.head_vocab_sizes");
         ple_eos = (int) g.i("qwen4exp.ple.eos_token_id");
         if (g.has("qwen4exp.ple.image_token_id")) ple_image = (int) g.i("qwen4exp.ple.image_token_id");
+        if (layer_split) return;
         const char* xm = std::getenv("Q4E_XCHG");
         // card to card by default (5 Dec: 8-byte words, the same bits, T 1 8.85 against 9.08 ms, T 3 13.51 / 13.96); Q4E_XCHG=host:
         // through page-locked host memory
@@ -2567,6 +2572,7 @@ struct Engine {
         s_l2 = false;
     }
     static void w_exchange_combine(const Card& kc, const Mat* next = nullptr, bool mixer_next = false) {
+        if (layer_split) return;
         static const bool none = [] { const char* e = std::getenv("Q4E_NOXCHG"); return e && std::string(e) == "1"; }();
         if (s_T && s_T <= TG && !none && !skip("combine") && on("getc1")) {   // Q4E_ON=getc1: k_w_put + k_w_getc1 (one block; slower, 4 Dec)
             k_w_put<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.x_slot, kc.x_flag, kc.cnt, kc.d_T);
@@ -3205,7 +3211,9 @@ struct Engine {
             mark(kc, "w_route");
             if (kc.w_seldump && !Lover)
                 CK(cudaMemcpyAsync(kc.w_seldump + (size_t) il * TMAX * TOPK, kc.w_sel, TMAX * TOPK * sizeof(int), cudaMemcpyDeviceToDevice, kc.st));
-            if (!skip("moe")) dispatch_exp(L.gu_type, [&](auto ty) {
+            if (layer_split && L.gu_type == T_Q8_0)
+                layer_q8_gu<<<dim3(TOPK*FFH/8,s_T),256,0,kc.st>>>(L.gate_e,L.up_e,kc.w_sel,kc.w_mixed,kc.w_h);
+            else if (!skip("moe")) dispatch_exp(L.gu_type, [&](auto ty) {
                 constexpr int TY = decltype(ty)::value;
                 if constexpr (TY == T_Q4_K || TY == T_Q5_K || q6t(TY)) {
                     // the row groups of a token cut to the blocks that fit on the card at once (each block loops over its groups: no
@@ -3268,7 +3276,7 @@ struct Engine {
             });
             mark(kc, "w_moe_gu");
             // the small graphs: no k_w_zero, the shared expert's down inside k_w_moe_down3 (after the second stream's gate|up)
-            const bool fused = s_T && !skip("moe") && !skip("shared") && !off("shdown");
+            const bool fused = L.d_type != T_Q8_0 && s_T && !skip("moe") && !skip("shared") && !off("shdown");
             if (!fused) k_w_zero<<<dim3(N / 256, tg()), 256, 0, kc.st>>>(kc.w_part, N, kc.d_T);
             if (fused) {
                 if (side) {
@@ -3278,7 +3286,9 @@ struct Engine {
                     k_w_swiglu<<<dim3(1, tg()), FFH, 0, kc.st>>>(kc.w_shgu, kc.w_shh, FFH, 2 * FFH, kc.d_T);
                 }
             }
-            if (!skip("moe")) dispatch_dn(L.d_type, [&](auto ty) {
+            if (layer_split && L.d_type == T_Q8_0)
+                layer_q8_down<<<dim3(N/8,s_T),256,0,kc.st>>>(L.down_e,kc.w_sel,kc.w_wsel,kc.w_h,kc.w_part);
+            else if (!skip("moe")) dispatch_dn(L.d_type, [&](auto ty) {
                 constexpr int TY = decltype(ty)::value;
                 if constexpr (TY == T_Q4_K || TY == T_Q5_K || q6t(TY)) {
                     // Q4E_ON=dwave (7 Dec, P1b): windows of Q4E_MOEWAVE_T (7) and more cap the row groups to the blocks that fit at once,
@@ -4311,7 +4321,6 @@ struct Engine {
             cut = cut || t < 0 || t == ple_eos;
             ctx[s] = cut ? ple_eos : t;
         }
-        size_t rows[16];
         const size_t rb = ple_tab->row_bytes();
         for (int n = 2; n <= 3; ++n) {
             uint64_t mixed = (uint64_t) (int64_t) ctx[0] * ple_mult[0];
@@ -4319,11 +4328,9 @@ struct Engine {
             for (int gi = 0; gi < 8; ++gi) {
                 const int h = (n - 2) * 8 + gi;
                 const uint64_t row = mixed % ple_voc[h] + ple_off[h];
-                if (ple_shards.count) rows[h] = row;
-                else table_row((int) ple_tab->type, ple_data + row * rb, 128, e + h * 128);
+                table_row((int) ple_tab->type, ple_data + row * rb, 128, e + h * 128);
             }
         }
-        if (ple_shards.count) ple_shards.read(rows, ple_tab->type, e);
     }
     // a token's input vector: its row of the token table, or for an image cell (slot's, at `cell`) the picture's encoder row
     void emb_row(int tok, int cell, float* y, int slot = 0) const {
@@ -5271,6 +5278,8 @@ static std::string default_draft_vocab() {
     return "draft_vocab.bin";
 }
 
+#include "layer_split.cuh"
+
 int serve_main(int argc, char** argv) {
     const ServeArgs a = parse_serve_args(argc, argv);
     Engine::set_cache_mib(a.cache_mib);   // --conversation-cache-mib sets the park pool's budget (Q4E_PARK_MIB still wins)
@@ -5279,6 +5288,14 @@ int serve_main(int argc, char** argv) {
     const std::vector<int> slot_ctxs = slot_ctx_env(16384);
     if (a.batch > 1) KV_SLOTS = std::min(a.batch, TMAX), KV_SLOT_CTXS = slot_ctxs;
     VISION = a.vision;
+    if (layer_split) {
+        if (VISION) throw std::runtime_error("layer split supports text only");
+        LayerPipeline pipeline(a.model);
+        ServeArgs opts = a;
+        opts.spec = opts.lookup = 0;
+        opts.batch = 1;
+        return serve(pipeline, opts);
+    }
     Engine en(a.model);
     // (12 Dec) the cards' least free memory after each step of the start, in one line (where the memory goes, e.g. for UD-Q5_K_XL)
     std::string mem;
@@ -5382,7 +5399,9 @@ int main(int argc, char** argv) {
         argc -= 2;
         --i;
     }
-    pf::p2p_check();   // (13 Dec) peer access tried in a child process first, before this one touches CUDA
+    const char* split_env = std::getenv("Q4E_LAYER_SPLIT");
+    layer_split = requested_cards > 2 || (split_env && std::string(split_env) == "1");
+    if (!layer_split) pf::p2p_check();   // (13 Dec) peer access tried in a child process first, before this one touches CUDA
     if (requested_cards > 2) {
         int visible = 0;
         if (cudaGetDeviceCount(&visible) != cudaSuccess || visible < requested_cards) {
@@ -5418,6 +5437,7 @@ int main(int argc, char** argv) {
     try {
         auto t0 = std::chrono::steady_clock::now();
         if (const char* cv = std::getenv("Q4E_CTX")) MAXPOS = ctx_round(std::atol(cv));
+        if (layer_split) return pipeline_dump(model, prompts, dump, greedy);
         Engine en(model);
         const char* mv = std::getenv("Q4E_MTP");
         const int KM = mv ? std::min(std::atoi(mv), TS - 1) : 0;
