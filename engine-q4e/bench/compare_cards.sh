@@ -7,7 +7,13 @@ if [[ $# != 5 || ! $4 =~ ^[2-6]$ ]]; then
 fi
 reference=$1 fork=$2 model=$3 max=$4 out=$5
 mkdir -- "$out"
-python3 -c 'import json; print(json.dumps([[1,42,123,456],[1]+[i*7919%100000 for i in range(256)]]))' > "$out/prompts.json"
+python3 - > "$out/prompts.json" <<'PYTHON'
+import json
+print(json.dumps([[1,42,123,456]] + [
+    [1]+[i*7919%100000 for i in range(n)] for n in (256,32,1024,2056,4096)
+]))
+PYTHON
+unset Q4E_LAYER_SPLIT Q4E_PF Q4E_WIN
 export Q4E_CTX=8192
 run_case() {
     local name=$1
@@ -16,8 +22,8 @@ run_case() {
         tail -20 "$out/$name.log" >&2
         return 1
     }
-    for i in 0 1; do
-        [[ -s "$out/$name.$i" && $(wc -l < "$out/$name.$i.tok") == 16 ]]
+    for i in 0 1 2 3 4 5; do
+        [[ $(stat -c %s "$out/$name.$i") == 993280 && $(wc -l < "$out/$name.$i.tok") == 16 ]]
         cmp "$out/$baseline.$i" "$out/$name.$i"
         cmp "$out/$baseline.$i.tok" "$out/$name.$i.tok"
     done
@@ -28,8 +34,12 @@ run_case reference "$reference"
 run_case default "$fork"
 run_case cards-2 "$fork" --cards 2
 
-# The layer pipeline uses q4e window kernels for every prompt. Upstream's
-# fast bulk reader can round differently. Compare like with like here.
+Q4E_LAYER_SPLIT=1 run_case bulk-2 "$fork" --cards 2
+for ((n=3; n<=max; n++)); do
+    run_case "bulk-$n" "$fork" --cards "$n"
+done
+
+# Check the fallback independently against upstream with the same window size.
 export Q4E_PF=0 Q4E_WIN=8
 baseline=windows
 run_case windows "$reference"

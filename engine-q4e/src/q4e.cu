@@ -1244,7 +1244,7 @@ static void scd_open(int dev) {
 }
 
 static bool layer_split = false;
-void load_card(Card& k, const GgufMin& g, int begin = 0, int end = NL) {
+void load_card(Card& k, const GgufMin& g, int begin = 0, int end = NL, bool with_draft = false) {
     CK(cudaSetDevice(k.dev));
     CK(cudaStreamCreateWithFlags(&k.st, cudaStreamNonBlocking));
     if (ipri()) {
@@ -1275,7 +1275,7 @@ void load_card(Card& k, const GgufMin& g, int begin = 0, int end = NL) {
         load_layer(k, g, k.L[il], il, vh, kh);
         if (!layer_split && k.c == 0 && il % 8 == 7) std::fprintf(stderr, "q4e: layers 0-%d loaded\n", il);
     }
-    if (!layer_split) {
+    if (!layer_split || with_draft) {
     // the MTP layer: its dense K-quant matrices as Q8_0 (they make drafts only: the window checks every one)
     g_dense_q8 = true;
 #ifdef Q4E_TITAN
@@ -1394,7 +1394,7 @@ void load_card(Card& k, const GgufMin& g, int begin = 0, int end = NL) {
         for (auto& L : k.L) {
             if (L.snapS) tab.push_back({L.snapS, L.S, 16 * HS * HS});
             if (L.snapC) tab.push_back({L.snapC, L.conv_st, 3 * 4096});
-            if (L.snapP) tab.push_back({L.snapP, L.ple_hist, 9 * D});
+            if (L.snapP && (!layer_split || !k.c)) tab.push_back({L.snapP, L.ple_hist, 9 * D});
         }
         k.n_ctab = (int) tab.size();
         k.d_ctab = (SnapCopy*) upload(tab.data(), tab.size() * sizeof(SnapCopy));
@@ -2825,7 +2825,7 @@ struct Engine {
         static const std::string v = [] { const char* e = std::getenv("Q4E_SKIP"); return std::string(e ? e : ""); }();
         return !v.empty() && ("," + v + ",").find("," + std::string(what) + ",") != std::string::npos;
     }
-    static void enqueue_wpart(const Card& kc, int p, const Layer* Lover = nullptr) {
+    static void enqueue_wpart(const Card& kc, int p, const Layer* Lover = nullptr, bool shared_mix = false) {
         const dim3 g32(D / 256, tg());
         if (p == 0) {
             mark(kc, "start");
@@ -2833,7 +2833,7 @@ struct Engine {
             return;
         }
         if (p == NPART - 1) {
-            if (!skip("hc")) w_hc_mix(kc, kc.head_norm, kc.head_down, kc.head_up);
+            if (!shared_mix && !skip("hc")) w_hc_mix(kc, kc.head_norm, kc.head_down, kc.head_up);
             mark(kc, "w_hc_mix");
             const int M = VOCAB / 2;
             if (skip("head")) return;
@@ -2854,7 +2854,7 @@ struct Engine {
         const int il = (p - 1) / 2;
         const Layer& L = Lover ? *Lover : kc.L[il];
         if ((p - 1) % 2 == 0) {
-            if (L.ple) {
+            if (L.ple && !shared_mix) {
                 // the BF16 rows read as they are (5 Dec; the same bits; Q4E_OFF=pbf: the F32 copies)
                 if (L.ple_key.type == T_BF16 && L.ple_value.type == T_BF16 && (!off("pbf") || !L.ple_key_f.d)) {
                     bbf16(kc, L.ple_key, kc.w_ple, N, kc.w_pk, D);
@@ -2875,7 +2875,7 @@ struct Engine {
                 k_w_part<<<g32, 256, 0, kc.st>>>(kc.w_res, kc.w_sqp, kc.d_T);
             }
             mark(kc, "w_ple");
-            if (!skip("hc")) w_hc_mix(kc, L.hca_norm, L.hca_di, L.hca_up);
+            if (!shared_mix && !skip("hc")) w_hc_mix(kc, L.hca_norm, L.hca_di, L.hca_up);
             mark(kc, "w_hc_mix");
             if (!L.attn) {
                 bq8(kc, L.qkvzba, kc.w_mixed, N, kc.w_qkvz, 6176);
@@ -3134,7 +3134,7 @@ struct Engine {
             w_exchange_combine(kc, &L.hcf_di, true);   // the MoE half starts with its mixer
             l2_join(kc);
         } else {
-            if (!skip("hc")) w_hc_mix(kc, L.hcf_norm, L.hcf_di, L.hcf_up);
+            if (!shared_mix && !skip("hc")) w_hc_mix(kc, L.hcf_norm, L.hcf_di, L.hcf_up);
             mark(kc, "w_hc_mix");
             // the shared expert's gate|up and swiglu on the second stream, beside the router and the routed experts (small graphs;
             // its down stays after the experts' down, so the sums are the same)
@@ -4163,7 +4163,7 @@ struct Engine {
     // ---------------------------------------------------------------- the drafter: the MTP layer over a window (q4e_win.cuh k_mtp_in)
     // m_e: the tokens' embeddings, m_h: the h rows (the residual the main model left at the position before each); out: m_out
     // (this layer's residual, for the next draft) and m_am (each token's draft: the best of this card's draft vocabulary half)
-    static void enqueue_mtp(const Card& kc) {
+    static void mtp_input(const Card& kc) {
         // eh_proj once over the T x HC rows [t][s] (the matrix read once, not a stream at a time: row t HC + s lands at w_res's
         // t D + s N; the same sums, 5 Dec) for windows of up to TS / HC; Q4E_OFF=ehone: a stream at a time
         const bool one = s_T >= 1 && HC * s_T <= TS && !off("ehone");
@@ -4178,8 +4178,8 @@ struct Engine {
         else
             for (int c = 0; c < HC; ++c) bq8(kc, kc.eh, kc.m_x + (size_t) c * TMAX * 2 * N, 2 * N, kc.w_res + c * N, D);
         k_w_part<<<dim3(D / 256, tg()), 256, 0, kc.st>>>(kc.w_res, kc.w_sqp, kc.d_T);
-        enqueue_wpart(kc, 1, &kc.mtp);
-        enqueue_wpart(kc, 2, &kc.mtp);
+    }
+    static void mtp_head(const Card& kc) {
         CK(cudaMemcpyAsync(kc.m_out, kc.w_res, (size_t) tg() * D * 4, cudaMemcpyDeviceToDevice, kc.st));
         w_hc_mix(kc, kc.hh_norm, kc.hh_down, kc.hh_up);
         if (kc.dout.q8)   // a Q8_0 head (UD-Q5_K_XL): the draft rows the same way
@@ -4193,6 +4193,12 @@ struct Engine {
             k_bk<T_Q6_K, 4, 8><<<(kc.nd + 127) / 128, 256, 0, kc.st>>>(kc.dout.d, kc.dout.rb, N, kc.w_mixed, N, kc.m_logits, kc.nd, kc.nd, kc.d_T);
         else k_bk<T_Q6_K, 4><<<(kc.nd + 127) / 128, 256, 0, kc.st>>>(kc.dout.d, kc.dout.rb, N, kc.w_mixed, N, kc.m_logits, kc.nd, kc.nd, kc.d_T);
         k_w_argmax_p<<<tg(), 1024, 0, kc.st>>>(kc.m_logits, kc.nd, kc.nd, kc.m_am, kc.d_T);
+    }
+    static void enqueue_mtp(const Card& kc) {
+        mtp_input(kc);
+        enqueue_wpart(kc, 1, &kc.mtp);
+        enqueue_wpart(kc, 2, &kc.mtp);
+        mtp_head(kc);
     }
     void capture_mtp() {
         for (int lg = 0; lg < 2; ++lg)
@@ -4216,7 +4222,7 @@ struct Engine {
         s_long = false;
     }
     // the draft vocabulary (uint32 ids) by halves: card c's output rows for its half
-    void load_drafter(const std::string& vocab_path) {
+    void load_drafter(const std::string& vocab_path, Card* target = nullptr) {
         std::ifstream f(vocab_path, std::ios::binary | std::ios::ate);
         if (!f) throw std::runtime_error("q4e: no draft vocabulary " + vocab_path);
         std::vector<uint32_t> v((size_t) f.tellg() / 4);
@@ -4224,7 +4230,8 @@ struct Engine {
         f.read((char*) v.data(), (std::streamsize) v.size() * 4);
         const GTensor& o = g.t("output.weight");
         const size_t half = (v.size() + 1) / 2;
-        for (auto& kc : k) {
+        for (int c = 0; c < 2; ++c) {
+            Card& kc = (target ? target : k)[c];
             CK(cudaSetDevice(kc.dev));
             kc.dids.assign(v.begin() + kc.c * half, v.begin() + std::min(v.size(), (kc.c + 1) * half));
             kc.nd = (int) kc.dids.size();
@@ -5290,9 +5297,10 @@ int serve_main(int argc, char** argv) {
     VISION = a.vision;
     if (layer_split) {
         if (VISION) throw std::runtime_error("layer split supports text only");
-        LayerPipeline pipeline(a.model);
+        LayerPipeline pipeline(a.model, a.spec > 0, a.draft_vocab);
         ServeArgs opts = a;
-        opts.spec = opts.lookup = 0;
+        opts.spec = std::min(a.spec, 2);
+        opts.lookup = std::min(a.lookup, 7);
         opts.batch = 1;
         return serve(pipeline, opts);
     }

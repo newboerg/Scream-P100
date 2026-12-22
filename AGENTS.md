@@ -22,9 +22,13 @@ Without a flag or with `--cards 2`, q4e uses the original two-way tensor split. 
 
 Each GPU owns a consecutive range of the 40 layers. The planner uses actual free VRAM minus 512 MiB per device and prefix sums of GGUF tensor sizes, KV and pooled key estimates, including the final output projection on the last card. It rounds to whole layers. Repacking, duplicated tensors and CUDA workspace make the estimate approximate. Startup checks for 256 MiB remaining per device after graph creation. A failed allocation or reserve check requires a smaller context or more free VRAM. There is no automatic spill of full layers.
 
-Each stage runs both tensor halves locally on a shared main stream with q4e's auxiliary streams. A local addition replaces the inter-card reduction. Residual and normalization data cross each boundary once via pinned host memory, with no peer access requirement. K/V and pooled keys stay local to the attention layer. Raw QSA index keys use upstream's mapped host storage. The next stage waits for the previous one. Extra cards primarily provide capacity. Speedup has not been demonstrated.
+Each stage runs both tensor halves locally on a shared main stream with q4e's auxiliary streams. They share the normalization, PLE and residual update. A local addition replaces the inter-card reduction. Residual and normalization data cross each boundary via pinned host memory, with no peer access requirement. K/V and pooled keys stay local to the attention layer. Raw QSA index keys use upstream's mapped host storage.
 
-The layer path supports a single text conversation, eight-token prompt windows and single-token tails and decode. It disables MTP, prompt lookup, vision and batch slots. A partial rewind replays the prompt from the start. The original bulk prefill and tiered KV paths remain specific to the default two-card engine. Layer profiles initially request 262144 positions for Q6 and 131072 for Q8. These are configuration values, not measured limits.
+For more than 32 new tokens, the layer reader processes all but the last token in blocks. Each stage can work on a different block. CUDA events order transfers between stages and guard reuse of the pinned host buffers. Ring depth equals the stage count. Q4E_LAYER_CHUNK defaults to 1024 and accepts 128 through 4096. The engine halves the block size to leave an estimated 320 MiB free, falling back to windows if 128 rows do not fit. Q4E_PF=0 forces windows. Single-token decode still traverses stages sequentially.
+
+The layer path supports one text conversation. A partial rewind replays the prompt. Tiered KV, vision and batch slots remain specific to the default two-card engine. Layer profiles initially request 262144 positions for Q6 and 131072 for Q8. These are configuration values. Check actual free memory before increasing context.
+
+For optional speculative decoding pass `--spec 2 --lookup 7` to q4e in serve mode. The final stage holds the MTP layer and draft vocabulary. The main model verifies up to eight rows and commits the accepted prefix. Use `--spec 0 --lookup 0` for direct throughput comparisons. MTP requires a compatible model and additional memory. Leave it disabled for Q8 until tested.
 
 ## Validation
 
@@ -34,7 +38,15 @@ On an idle host, set MAX_CARDS to the number of visible P100s and OUTPUT_DIR to 
 bash engine-q4e/bench/compare_cards.sh "$UPSTREAM_Q4E" engine-q4e/build/q4e "$FIRST_GGUF" "$MAX_CARDS" "$OUTPUT_DIR"
 ```
 
-For Q6 on two 16 GiB cards set Q4E_KV_KEEP_MIB=700 and Q4E_PF_CHUNK=256 for the reference and fork. The script compares all 248320 next-token float logits and 16 greedy IDs after 4 and 257 input tokens at 8192 context. The first comparison uses the original defaults. For the layer path use Q4E_PF=0 and Q4E_WIN=8 on the reference. The bulk reader and window kernels can produce different logits and generated text.
+For Q6 on two 16 GiB cards set Q4E_KV_KEEP_MIB=700 and Q4E_PF_CHUNK=256 for the reference and fork. The script compares all 248320 next-token float logits and 16 greedy IDs after 4, 257, 33, 1025, 2057 and 4097 input tokens at 8192 context. The first comparison uses the original defaults. Check the fallback against upstream separately with Q4E_PF=0 and Q4E_WIN=8. Different reader kernels can produce different logits.
+
+To test generation, continuation and rewind with greedy decoding and seeded sampling, capture stdout from each command and compare token arrays. Inspect stderr for acceptance statistics.
+
+```sh
+Q4E_LAYER_SPLIT=1 python3 engine-q4e/bench/layer_serve.py engine-q4e/build/q4e "$FIRST_GGUF" --spec 0 --lookup 0 > plain.jsonl
+Q4E_LAYER_SPLIT=1 python3 engine-q4e/bench/layer_serve.py engine-q4e/build/q4e "$FIRST_GGUF" --spec 2 --lookup 7 > drafts.jsonl
+cmp plain.jsonl drafts.jsonl
+```
 
 For Q8_0, extract the first eight experts from each of blk.0.ffn_down_exps.weight, blk.0.ffn_gate_exps.weight and blk.0.ffn_up_exps.weight (8912896 bytes each). Pass the three raw slices in that order.
 
@@ -45,7 +57,7 @@ compute-sanitizer --tool memcheck --error-exitcode 19 /tmp/layer-q8 DOWN GATE UP
 
 On LOKI the Q8_0 kernel comparison against CPU dot products gave maximum absolute errors below 9e-7 on both halves. Memcheck found zero errors. This checks selected real weights only. Full inference on 3, 4, 5 and 6 physical P100s remains open.
 
-## LOKI results, 2026-12-22
+## Earlier window-only measurements at 793d92f, 2026-12-22
 
 Two Tesla P100 PCIe 16 GB on separate sockets, SYS interconnect, CUDA 12.8 sm_60. Built upstream 317079b from a git archive and the fork in separate RAM builds. With UD-Q4_K_XL and UD-Q6_K, default and explicit `--cards 2` matched upstream byte for byte for both prompts and both token files per quant. The forced layer path separately matched the upstream window reference on both models. In the 257-token Q4 case the default bulk reader and windows gave different first IDs (197 and 220 respectively). This is reproducible with upstream alone.
 
@@ -61,3 +73,18 @@ The Q4 text server test sent three GEN requests with 4, 2057 and 4 tokens in one
 For a separate Q4 regression build on LOKI, logical stage d selected CUDA device d modulo 2. Each physical board's estimated capacity was divided by the number of stages assigned to it. Only this test binary relaxed the visible-device count check. Three, four, five and six stages matched the upstream window dumps byte for byte for both prompts. This exercises the residual transfers, layer boundaries and local KV placement. It cannot test addressing physical devices 2–5, their PCIe topology or aggregate VRAM. The release executable rejects requests for more visible GPUs than are available.
 
 The same test build also matched the Q6 window reference with three logical stages (11, 20 and 9 layers) on two physical boards at 8192 context.
+
+## Pipelined prefill on LOKI, 2026-12-22
+
+Two physical P100s, the same CUDA build settings and quant files as above. The default engine, explicit `--cards 2` and forced layer engine each matched upstream 317079b byte for byte on all six lengths for both models. The separate test build also matched upstream with three through six logical stages on Q4 and three on Q6. The release executable returned exit status 2 when asked for three cards on this host. Q4 generated identical tokens for eight serve requests across greedy and seeded sampling, continuation and rewind with and without drafts.
+
+Median of three warm requests with 2048 input and 128 output tokens, 8192 context, one slot, greedy, no drafts. The earlier reference runs used 793d92f in original two-card mode, Strata 0.2.34 with automatic layer placement and llama.cpp 3f4c934b9 with equal layer split. Strata converted some weights and llama.cpp used HTTP. All runs used the same input IDs. Each cell gives prefill tokens/s, decode tokens/s and total seconds.
+
+| Quant | Original two-card mode | New layer mode on two cards | Strata | llama.cpp |
+| --- | --- | --- | --- | --- |
+| Q4 | 1940.7 / 108.7 / 2.233 | 1453.2 / 69.5 / 3.239 | 693.3 / 56.4 / 5.212 | 648.6 / 45.1 / 6.021 |
+| Q6 | 848.3 / 109.5 / 3.582 | 1438.6 / 69.6 / 3.250 | 657.4 / 55.2 / 5.417 | 633.7 / 45.2 / 6.093 |
+
+With 256 input tokens and 128 output tokens, original Q6 took 1.388 s and the new layer mode took 2.027 s. Keep the two-card default, especially for long replies. With MTP and lookup enabled the new layer mode took 1.804 s and 3.266 s on the short and long Q6 cases. Its prefill block fell from 1024 to 512 for memory. All 776 Q6 benchmark tokens matched with and without drafts, as did Q4. Leave layer drafting opt-in. The original engine and this fork in two-card mode also matched all 776 Q4 tokens with drafts enabled, at 2.082 s and 2.083 s for the long case.
+
+The fallback with Q4E_PF=0 also matched the original eight-row window reference for 4 and 257 input tokens on Q4 and Q6. The maximum temperatures sampled every five seconds throughout these short tests were 47 and 46 °C. Repeat thermal testing under sustained load on the target hardware.
