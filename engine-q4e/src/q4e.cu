@@ -1704,7 +1704,10 @@ static void p2p_check() {
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), r.status == 0 ? ok : r.why.c_str());
 }
 }
+#include "ple_shards.cuh"
+static int requested_cards = 2;
 struct Engine {
+    PleShards ple_shards;
     GgufMin g;
     Card k[2];
     const GTensor* tok_embd;
@@ -1755,12 +1758,13 @@ struct Engine {
         if (const char* tr = std::getenv("Q4E_TABLES_RAM"); !tr || std::string(tr) != "0") {   // Q4E_TABLES_RAM=0: read the mapping
             const auto t0 = std::chrono::steady_clock::now();
             tok_data = own_copy(tok_embd, tok_own);
-            ple_data = own_copy(ple_tab, ple_own, tables_pin());
+            if (requested_cards == 2) ple_data = own_copy(ple_tab, ple_own, tables_pin());
             std::fprintf(stderr, "q4e: token and PLE tables in own memory%s (%.1f GB) in %.1f s\n",
                          tables_pin() ? ", PLE's page-locked" : "",
                          (tok_embd->nbytes + ple_tab->nbytes) / 1e9,
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         }
+        if (requested_cards > 2) ple_shards.load(*ple_tab, requested_cards - 2);
         ple_mult = g.ua("qwen4exp.ple.layer_multipliers");
         ple_off = g.ua("qwen4exp.ple.head_offsets");
         ple_voc = g.ua("qwen4exp.ple.head_vocab_sizes");
@@ -4307,6 +4311,7 @@ struct Engine {
             cut = cut || t < 0 || t == ple_eos;
             ctx[s] = cut ? ple_eos : t;
         }
+        size_t rows[16];
         const size_t rb = ple_tab->row_bytes();
         for (int n = 2; n <= 3; ++n) {
             uint64_t mixed = (uint64_t) (int64_t) ctx[0] * ple_mult[0];
@@ -4314,9 +4319,11 @@ struct Engine {
             for (int gi = 0; gi < 8; ++gi) {
                 const int h = (n - 2) * 8 + gi;
                 const uint64_t row = mixed % ple_voc[h] + ple_off[h];
-                table_row((int) ple_tab->type, ple_data + row * rb, 128, e + h * 128);
+                if (ple_shards.count) rows[h] = row;
+                else table_row((int) ple_tab->type, ple_data + row * rb, 128, e + h * 128);
             }
         }
+        if (ple_shards.count) ple_shards.read(rows, ple_tab->type, e);
     }
     // a token's input vector: its row of the token table, or for an image cell (slot's, at `cell`) the picture's encoder row
     void emb_row(int tok, int cell, float* y, int slot = 0) const {
@@ -5364,7 +5371,25 @@ int main(int argc, char** argv) {
     // default since 12.2) the read's kernels came in during the first prompt read and took ~35 MB a card the load had already given
     // away. CUDA_MODULE_LOADING set in the environment wins
     setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) != "--cards") continue;
+        if (i + 1 >= argc || std::string(argv[i+1]).size() != 1 || argv[i+1][0] < '2' || argv[i+1][0] > '6') {
+            std::fprintf(stderr, "q4e: --cards requires a count from 2 to 6\n");
+            return 2;
+        }
+        requested_cards = argv[i+1][0] - '0';
+        std::move(argv+i+2, argv+argc+1, argv+i);
+        argc -= 2;
+        --i;
+    }
     pf::p2p_check();   // (13 Dec) peer access tried in a child process first, before this one touches CUDA
+    if (requested_cards > 2) {
+        int visible = 0;
+        if (cudaGetDeviceCount(&visible) != cudaSuccess || visible < requested_cards) {
+            std::fprintf(stderr, "q4e: requested %d cards, CUDA sees %d\n", requested_cards, visible);
+            return 2;
+        }
+    }
     if (wants_serve(argc, argv)) {
         int code = 1;
         try {

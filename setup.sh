@@ -146,7 +146,7 @@ declare -A SHA=([${IQ3_S[0]}]=4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb8
 [ $# -ge 1 ] && [ "${1#-}" = "$1" ] || die "usage: bash setup.sh DATA [--model iq3_s|q4_k_xl|edge0|qwen4_35b] [--engine split|q4e] [--quant q4_k_xl|q5_k_xl|q3_k_xl|abliterated] [--models DIR] [--strata DIR] [--no-pictures] [--pictures-gpu] [--cpu-experts] [--route-prior X] [--ram 96|64|32] [--coder] [--fast] [--gpu A,B] [--p5000] [--check]"
 DATA=$1
 shift
-MODEL=iq3_s ENGINE= QUANT=q4_k_xl MODELS='' STRATA='' PICTURES=1 PICTURES_GPU=0 CPU_EXPERTS=0 PRIOR=0 RAM=96 RAM_SET=0 CODER=0 FAST=0 CHECK=0 GPU='' P5000=0
+MODEL=iq3_s ENGINE= QUANT=q4_k_xl MODELS='' STRATA='' PICTURES=1 PICTURES_GPU=0 CPU_EXPERTS=0 PRIOR=0 RAM=96 RAM_SET=0 CODER=0 FAST=0 CHECK=0 CARDS=2 GPU='' P5000=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --model) MODEL=${2:?--model iq3_s, q4_k_xl, edge0 or qwen4_35b}
@@ -163,8 +163,8 @@ while [ $# -gt 0 ]; do
     --ram) RAM=${2:?--ram 96, 64 or 32}; RAM_SET=1; [ "$RAM" = 96 ] || [ "$RAM" = 64 ] || [ "$RAM" = 32 ] || die "--ram: 96, 64 or 32"; shift 2 ;;
     --coder) CODER=1; shift ;;
     --fast) FAST=1; shift ;;
-    --gpu) GPU=${2:?--gpu A,B}; echo "$GPU" | grep -Eq '^[0-9]+,[0-9]+$' && [ "${GPU%,*}" != "${GPU#*,}" ] ||
-             die "--gpu: two different card numbers as nvidia-smi shows them, e.g. 1,2"; shift 2 ;;
+    --cards) CARDS=${2:?--cards 2..6}; [[ "$CARDS" =~ ^[2-6]$ ]] || die "--cards: expected 2 through 6"; shift 2 ;;
+    --gpu) GPU=${2:?--gpu A,B,...}; shift 2 ;;
     --p5000) P5000=1; shift ;;
     --check) CHECK=1; shift ;;
     *) die "unknown option $1" ;;
@@ -279,13 +279,20 @@ pick_pair() {   # lines "index used numa" -> "i,j"
             }
             print pair}'
 }
+if (( CARDS > 2 )); then
+  [[ "$MODEL" == qwen4_35b && "${ENGINE:-q4e}" == q4e ]] || die "--cards above 2 requires qwen4_35b on q4e"
+  if [[ -z "$GPU" ]]; then GPU=$(seq -s, 0 $((CARDS-1))); fi
+fi
+if [[ -n "$GPU" ]]; then
+  python3 -c 'import sys; ids=sys.argv[1].split(","); sys.exit(not (all(i.isdecimal() for i in ids) and len(ids)==len(set(map(int,ids)))==int(sys.argv[2])))' "$GPU" "$CARDS" || die "--gpu must list --cards distinct indices"
+fi
 GPU_LIST=0,1
 CARDNAME="Tesla P100"
 CARDRE="P100"
 [ "$P5000" = 0 ] || { CARDNAME="Quadro P5000"; CARDRE="P5000"; }
 if [ -n "$GPU" ]; then
   GPU_LIST=$GPU
-  ok "two $CARDNAME: cards $GPU_LIST (--gpu)"
+  ok "$CARDS $CARDNAME: cards $GPU_LIST (--gpu)"
 elif command -v nvidia-smi >/dev/null; then
   p100=$( (nvidia-smi --query-gpu=index,name,pci.bus_id,memory.used --format=csv,noheader,nounits || true) | awk -F', ' -v re="$CARDRE" '$0 ~ re {print $1, $3, $4}' |
     while read -r i bus used; do
@@ -563,12 +570,12 @@ else
   [ "$NEXTN" = 1 ] && mtp=nextn
   python3 "$HERE/profile/fill_profile.py" --models "$MODELS" --mtp "$mtp" --tokenizer "$PREP/tokenizer" \
     ${vis[@]+"${vis[@]}"} ${coder[@]+"${coder[@]}"} --logs "$DATA/logs" --model "$MODEL" --route-prior "$PRIOR" --ram "$RAM" \
-    --gpu "$GPU_LIST" --exe "$EXE" --engine "$ENGINE" --quant "$QUANT" --out "$CFG" ${p5[@]+"${p5[@]}"}
+    --cards "$CARDS" --gpu "$GPU_LIST" --exe "$EXE" --engine "$ENGINE" --quant "$QUANT" --out "$CFG" ${p5[@]+"${p5[@]}"}
   # q4e: also the one-chat config (one conversation at a time, the read in chunks of 4096; docs/Q4E.md, "One chat or four");
   # UD-Q5_K_XL's profile.json is one chat already
   if [ "$ENGINE" = q4e ] && [ "$QUANT" != q5_k_xl ] && [ ! -f "$DATA/profile-one.json" ]; then
     python3 "$HERE/profile/fill_profile.py" --models "$MODELS" --mtp "$mtp" --tokenizer "$PREP/tokenizer" ${vis[@]+"${vis[@]}"} \
-      --logs "$DATA/logs" --model "$MODEL" --gpu "$GPU_LIST" --exe "$EXE" --engine q4e --quant "$QUANT" --one-chat --out "$DATA/profile-one.json" ${p5[@]+"${p5[@]}"}
+      --logs "$DATA/logs" --model "$MODEL" --cards "$CARDS" --gpu "$GPU_LIST" --exe "$EXE" --engine q4e --quant "$QUANT" --one-chat --out "$DATA/profile-one.json" ${p5[@]+"${p5[@]}"}
   fi
 fi
 CFG1=$DATA/profile-one.json

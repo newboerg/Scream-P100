@@ -146,7 +146,8 @@ def main():
     ap.add_argument("--draft-vocab", help="another draft vocabulary (default engine/data/draft_vocab_sl.bin)")
     ap.add_argument("--exe", help="the engine (default build/split/strata-split-2; with --ram 32, and --ram 64 with q4_k_xl, "
                                   "build-32g/split/strata-split-2)")
-    ap.add_argument("--gpu", default="0,1")
+    ap.add_argument("--cards", type=int, choices=range(2, 7), default=2)
+    ap.add_argument("--gpu", help="ordered GPU indices (default: first --cards devices)")
     ap.add_argument("--ram", choices=["96", "64", "32"], default="96",
                     help="64: the 64 GB mode (README, \"64 GB of RAM\"; with q4_k_xl docs/GUIDE.md, \"UD-Q4_K_XL on 64 GB\"); "
                          "32: the 32 GB mode (--model q4_k_xl with --coder or --fast; docs/GUIDE.md, \"32 GB of RAM\")")
@@ -189,12 +190,15 @@ def main():
         sys.exit("--fast: only with --model q4_k_xl (the settings were measured on UD-Q4_K_XL only)")
     if a.fast and a.route_prior != "0":
         sys.exit("--fast sets FNX_ROUTE_PRIOR=1.0 itself: leave --route-prior out")
-    cards = a.gpu.split(",")
-    if len(cards) != 2 or not all(c.strip().isdigit() for c in cards) or cards[0].strip() == cards[1].strip():
-        sys.exit("--gpu: two different card numbers, e.g. 0,1")
+    cards = a.gpu.split(",") if a.gpu else list(map(str, range(a.cards)))
+    if (len(cards) != a.cards or not all(c.strip().isdigit() for c in cards)
+            or len(set(map(int, cards))) != a.cards):
+        sys.exit("--gpu must list --cards distinct GPU indices")
     template, files = MODELS[a.model]
     if a.engine is None:   # Qwen4-35B-A3B on q4e unless --engine split
         a.engine = "q4e" if a.model == "qwen4_35b" else "split"
+    if a.cards > 2 and a.engine != "q4e":
+        sys.exit("--cards > 2 requires q4e")
     if a.one_chat and a.engine != "q4e":
         sys.exit("--one-chat: with --engine q4e only")
     if a.engine == "q4e":   # Qwen4-35B-A3B on q4e: its own template and build (pictures: the same encoder, --vision)
@@ -254,6 +258,8 @@ def main():
         # 1,820 tok/s) and still keeps ~191,000 positions on the cards
         cfg["env"]["Q4E_PF_CHUNK"] = "4096"
         cfg["env"]["Q4E_KV_KEEP_TIER_MIB"] = "2250"
+    if a.cards > 2:
+        cfg["args"].extend(["--cards", str(a.cards)])
     cfg["gpu"] = ",".join(c.strip() for c in cards)
     if a.p5000 and a.engine == "q4e":
         # q4e's sm_61 prompt path is selected at compile time (engine-q4e/build.sh --p5000), and its windows are f32 already:
